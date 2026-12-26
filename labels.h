@@ -34,16 +34,69 @@ namespace detail {
 //If this becomes a performance limiter, transpose the data somewhere
 template<typename T>
 __global__ void self_dots(int n, int d, T* data, T* dots) {
-	T accumulator = 0;
     int global_id = blockDim.x * blockIdx.x + threadIdx.x;
 
     if (global_id < n) {
-        for (int i = 0; i < d; i++) {
-            T value = data[i + global_id * d];
+        const T* row = data + static_cast<size_t>(global_id) * static_cast<size_t>(d);
+        T acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+        int i = 0;
+        for (; i + 3 < d; i += 4) {
+            T v0 = row[i];
+            T v1 = row[i + 1];
+            T v2 = row[i + 2];
+            T v3 = row[i + 3];
+            acc0 += v0 * v0;
+            acc1 += v1 * v1;
+            acc2 += v2 * v2;
+            acc3 += v3 * v3;
+        }
+        T accumulator = (acc0 + acc1) + (acc2 + acc3);
+        for (; i < d; i++) {
+            T value = row[i];
             accumulator += value * value;
         }
         dots[global_id] = accumulator;
-    }    
+    }
+}
+
+// Coalesced warp-per-point squared norm: 32 threads read consecutive
+// dimensions of one row-major point and reduce with warp shuffles.
+template<typename T>
+__global__ void self_dots_warp(int n, int d, const T* __restrict__ data,
+                               T* __restrict__ dots) {
+    int warp_id = (blockDim.x * blockIdx.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+
+    if (warp_id < n) {
+        const T* row = data + static_cast<size_t>(warp_id) * static_cast<size_t>(d);
+        T acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+        int i = lane;
+        for (; i + 96 < d; i += 128) {
+            T v0 = row[i];
+            T v1 = row[i + 32];
+            T v2 = row[i + 64];
+            T v3 = row[i + 96];
+            acc0 += v0 * v0;
+            acc1 += v1 * v1;
+            acc2 += v2 * v2;
+            acc3 += v3 * v3;
+        }
+        T accumulator = (acc0 + acc1) + (acc2 + acc3);
+        for (; i < d; i += 32) {
+            T value = row[i];
+            accumulator += value * value;
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 9
+            accumulator += __shfl_down_sync(0xffffffffu, accumulator, offset);
+#else
+            accumulator += __shfl_down(accumulator, offset);
+#endif
+        }
+        if (lane == 0) {
+            dots[warp_id] = accumulator;
+        }
+    }
 }
 
 
@@ -51,8 +104,18 @@ template<typename T>
 void make_self_dots(int n, int d,
                     thrust::device_vector<T>& data,
                     thrust::device_vector<T>& dots) {
-    self_dots<<<(n-1)/256+1, 256>>>(n, d, thrust::raw_pointer_cast(data.data()),
-                                    thrust::raw_pointer_cast(dots.data()));
+    if (n <= 0) return;
+    const int warp_threshold = (sizeof(T) > 4) ? 96 : 16;
+    if (d >= warp_threshold) {
+        // 8 warps (256 threads) per block, one warp per point.
+        self_dots_warp<<<(n + 7) / 8, 256>>>(n, d,
+                                             thrust::raw_pointer_cast(data.data()),
+                                             thrust::raw_pointer_cast(dots.data()));
+    } else {
+        self_dots<<<(n - 1) / 256 + 1, 256>>>(n, d,
+                                              thrust::raw_pointer_cast(data.data()),
+                                              thrust::raw_pointer_cast(dots.data()));
+    }
 }
 
 template<typename T>
@@ -143,13 +206,38 @@ template<typename T>
 __global__ void make_new_labels(int n, int k, T* pairwise_distances,
                                 int* labels, int* changes,
                                 T* distances) {
-    T min_distance = DBL_MAX;
-    T min_idx = -1;
+    T min_distance = static_cast<T>(DBL_MAX);
+    int min_idx = -1;
     int global_id = threadIdx.x + blockIdx.x * blockDim.x;
     if (global_id < n) {
         int old_label = labels[global_id];
-        for(int c = 0; c < k; c++) {
-            T distance = pairwise_distances[c * n + global_id];
+        const size_t stride = static_cast<size_t>(n);
+        const T* dist_col = pairwise_distances + global_id;
+        int c = 0;
+        for (; c + 3 < k; c += 4) {
+            T d0 = dist_col[static_cast<size_t>(c) * stride];
+            T d1 = dist_col[static_cast<size_t>(c + 1) * stride];
+            T d2 = dist_col[static_cast<size_t>(c + 2) * stride];
+            T d3 = dist_col[static_cast<size_t>(c + 3) * stride];
+            if (d0 < min_distance) {
+                min_distance = d0;
+                min_idx = c;
+            }
+            if (d1 < min_distance) {
+                min_distance = d1;
+                min_idx = c + 1;
+            }
+            if (d2 < min_distance) {
+                min_distance = d2;
+                min_idx = c + 2;
+            }
+            if (d3 < min_distance) {
+                min_distance = d3;
+                min_idx = c + 3;
+            }
+        }
+        for (; c < k; c++) {
+            T distance = dist_col[static_cast<size_t>(c) * stride];
             if (distance < min_distance) {
                 min_distance = distance;
                 min_idx = c;
@@ -157,9 +245,21 @@ __global__ void make_new_labels(int n, int k, T* pairwise_distances,
         }
         labels[global_id] = min_idx;
         distances[global_id] = sqrt(min_distance);
-        if (old_label != min_idx) {
+        bool changed = (old_label != min_idx);
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 9
+        unsigned int active = __activemask();
+        unsigned int ballot = __ballot_sync(active, changed);
+        if (ballot != 0u) {
+            int leader = __ffs(ballot) - 1;
+            if ((threadIdx.x & 31) == leader) {
+                atomicAdd(changes, __popc(ballot));
+            }
+        }
+#else
+        if (changed) {
             atomicAdd(changes, 1);
         }
+#endif
     }
 }
 
